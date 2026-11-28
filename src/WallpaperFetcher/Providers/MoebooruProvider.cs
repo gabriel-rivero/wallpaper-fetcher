@@ -35,15 +35,31 @@ public sealed class MoebooruProvider : IWallpaperProvider
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         var posts = await JsonSerializer.DeserializeAsync<List<Post>>(stream, JsonOpts, ct);
 
-        return (posts ?? new List<Post>())
+        var sized = (posts ?? new List<Post>())
             .Where(p => !string.IsNullOrWhiteSpace(p.FileUrl)
                         && p.Width >= query.MinWidth && p.Height >= query.MinHeight)
+            .ToList();
+
+        // Prefer art already drawn in the monitor's orientation so a portrait display doesn't get a
+        // heavily cropped landscape image; fall back to every sized post if none match.
+        var oriented = sized.Where(p => MatchesOrientation(p.Width, p.Height, query.Orientation)).ToList();
+        if (oriented.Count > 0)
+            sized = oriented;
+
+        return sized
             .Select(p => new WallpaperCandidate(
                 Name, p.Id.ToString(), p.FileUrl,
                 string.IsNullOrWhiteSpace(p.PreviewUrl) ? null : p.PreviewUrl,
                 p.Width, p.Height))
             .ToList();
     }
+
+    private static bool MatchesOrientation(int width, int height, WallpaperOrientation orientation) => orientation switch
+    {
+        WallpaperOrientation.Portrait => height > width,
+        WallpaperOrientation.Landscape => width > height,
+        _ => true,
+    };
 
     private sealed class Post
     {

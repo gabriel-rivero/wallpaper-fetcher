@@ -1,13 +1,22 @@
 // Entry point: --install/--uninstall manage the logon startup entry; default/--run does one
 // fetch-and-set pass (per-monitor wallpapers, accent color, optional Playnite background copy),
 // acquiring the image from the first of several wallpaper providers that answers.
+// --watch does an initial pass and then keeps running, re-running it whenever a monitor is
+// connected/disconnected or the display layout changes; this is what the logon entry launches.
 // [STAThread] is required: IDesktopWallpaper.GetMonitorRECT fails with E_FAIL from an MTA thread.
+using System.Windows.Forms;
 using WallpaperFetcher.Providers;
 
 namespace WallpaperFetcher;
 
 public static class Program
 {
+    private const string WatchMutexName = @"Local\WallpaperFetcher.Watch";
+
+    // Set when a display change arrives while an update is already running, so the update loop
+    // does one more pass after the current one instead of dropping the change.
+    private static int _rerunRequested;
+
     [STAThread]
     public static int Main(string[] args) => RunAsync(args).GetAwaiter().GetResult();
 
@@ -25,6 +34,75 @@ public static class Program
             return 0;
         }
 
+        return args.Contains("--watch")
+            ? await WatchAsync(args)
+            : await ApplyOnceAsync(args);
+    }
+
+    private static Task<int> WatchAsync(string[] args)
+    {
+        // The logon entry and a manual launch must not fight over the wallpaper/COM state.
+        using var singleInstance = new Mutex(initiallyOwned: false, WatchMutexName);
+        if (!singleInstance.WaitOne(0))
+        {
+            Logger.Log("Another WallpaperFetcher watch process is already running; exiting.");
+            return Task.FromResult(0);
+        }
+
+        Logger.Log("=== WallpaperFetcher watch mode started ===");
+
+        using var watcher = new DisplayChangeWatcher();
+        using var gate = new SemaphoreSlim(1, 1);
+        watcher.DisplaysChanged += () => _ = UpdateWallpapersAsync(args, gate);
+
+        // Start the first pass from inside the message loop: Application.Run installs the WinForms
+        // synchronization context, so every await in the apply path resumes on this STA thread
+        // (COM calls such as GetMonitorRECT fail when made from the thread pool's MTA threads).
+        var firstPass = new System.Windows.Forms.Timer { Interval = 100 };
+        firstPass.Tick += async (_, _) =>
+        {
+            firstPass.Stop();
+            firstPass.Dispose();
+            await UpdateWallpapersAsync(args, gate);
+        };
+        firstPass.Start();
+
+        Logger.Log("Watching for monitor connect/disconnect and display changes...");
+        Application.Run();
+        Logger.Log("=== WallpaperFetcher watch mode stopped ===");
+        return Task.FromResult(0);
+    }
+
+    private static async Task UpdateWallpapersAsync(string[] args, SemaphoreSlim gate)
+    {
+        if (!await gate.WaitAsync(0))
+        {
+            Interlocked.Exchange(ref _rerunRequested, 1);
+            Logger.Log("A wallpaper update is already running; it will run once more when it finishes.");
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _rerunRequested, 0);
+                await ApplyOnceAsync(args);
+            }
+            while (Interlocked.Exchange(ref _rerunRequested, 0) == 1);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"Wallpaper update failed: {ex}");
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static async Task<int> ApplyOnceAsync(string[] args)
+    {
         var config = AppConfig.LoadOrCreate();
 
         var categoryOverride = GetArgValue(args, "--category");
@@ -114,7 +192,13 @@ public static class Program
         if (themeMode is not null)
             Logger.Log($"Windows theme is {themeMode}; biasing wallpaper search toward a matching image.");
 
-        var query = new WallpaperQuery(category, width, height, themeMode);
+        var orientation = width > height ? WallpaperOrientation.Landscape
+            : height > width ? WallpaperOrientation.Portrait
+            : WallpaperOrientation.Square;
+        Logger.Log($"Fetching {category} wallpaper for monitor {monitorIndex} " +
+            $"({width}x{height}, {orientation.ToString().ToLowerInvariant()}).");
+
+        var query = new WallpaperQuery(category, width, height, themeMode, orientation);
         var candidate = await chain.GetWallpaperAsync(
             query, config.DarkModeMaxBrightness, config.LightModeMinBrightness, http,
             config.MaxRetries, TimeSpan.FromSeconds(config.BaseDelaySeconds), CancellationToken.None);

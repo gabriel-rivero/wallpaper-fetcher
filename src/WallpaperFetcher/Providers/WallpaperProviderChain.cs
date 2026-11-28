@@ -9,6 +9,11 @@ public sealed class WallpaperProviderChain
     // provider gets a head start (and wins if it's healthy) without a dead one blocking the rest.
     private static readonly TimeSpan HedgeStagger = TimeSpan.FromMilliseconds(400);
 
+    // Provider metadata calls fail fast: a monitor hotplug often coincides with a brief network drop
+    // (dock renegotiation), and four providers each burning the HttpClient's 20s timeout would stall
+    // the display-change update for over a minute. Healthy APIs answer in well under a second.
+    private static readonly TimeSpan ProviderQueryTimeout = TimeSpan.FromSeconds(8);
+
     private readonly List<IWallpaperProvider> _providers;
     private readonly bool _hedge;
 
@@ -69,7 +74,7 @@ public sealed class WallpaperProviderChain
         {
             try
             {
-                var candidates = await provider.GetCandidatesAsync(query, ct);
+                var candidates = await QueryProviderAsync(provider, query, ct);
                 if (candidates.Count > 0)
                 {
                     Logger.Log($"Provider '{provider.Name}' returned {candidates.Count} candidate(s).");
@@ -130,12 +135,20 @@ public sealed class WallpaperProviderChain
     {
         try
         {
-            return (provider.Name, await provider.GetCandidatesAsync(query, ct), null);
+            return (provider.Name, await QueryProviderAsync(provider, query, ct), null);
         }
         catch (Exception ex)
         {
             return (provider.Name, Array.Empty<WallpaperCandidate>(), ex);
         }
+    }
+
+    private static async Task<IReadOnlyList<WallpaperCandidate>> QueryProviderAsync(
+        IWallpaperProvider provider, WallpaperQuery query, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ProviderQueryTimeout);
+        return await provider.GetCandidatesAsync(query, timeout.Token);
     }
 
     private static IWallpaperProvider? Resolve(string name, HttpClient http, string? apiKey) =>

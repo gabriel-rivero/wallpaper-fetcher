@@ -25,6 +25,21 @@ public sealed class WallhavenProvider : IWallpaperProvider
 
     public async Task<IReadOnlyList<WallpaperCandidate>> GetCandidatesAsync(WallpaperQuery query, CancellationToken ct)
     {
+        var candidates = await SearchAsync(query, ct);
+
+        // A portrait/landscape filter can come back empty for niche tags; retry once without it
+        // so an orientation preference never costs the whole provider.
+        if (candidates.Count == 0 && query.Orientation != WallpaperOrientation.Square)
+        {
+            Logger.Log($"Provider 'wallhaven' returned no {query.Orientation.ToString().ToLowerInvariant()} candidates; retrying without the orientation filter.");
+            candidates = await SearchAsync(query with { Orientation = WallpaperOrientation.Square }, ct);
+        }
+
+        return candidates;
+    }
+
+    private async Task<List<WallpaperCandidate>> SearchAsync(WallpaperQuery query, CancellationToken ct)
+    {
         var url = BuildSearchUrl(query);
         using var response = await _http.GetAsync(url, ct);
         response.EnsureSuccessStatusCode();
@@ -57,6 +72,11 @@ public sealed class WallhavenProvider : IWallpaperProvider
             parts.Add("categories=100");
             parts.Add($"q={Uri.EscapeDataString(WallpaperTags.RandomGameFranchise())}");
         }
+
+        if (query.Orientation == WallpaperOrientation.Portrait)
+            parts.Add("ratios=portrait");
+        else if (query.Orientation == WallpaperOrientation.Landscape)
+            parts.Add("ratios=landscape");
 
         if (query.PreferredMode is not null)
             parts.Add($"colors={(query.PreferredMode == ThemeMode.Dark ? DarkSwatch : LightSwatch)}");

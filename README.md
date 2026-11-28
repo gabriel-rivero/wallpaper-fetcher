@@ -2,7 +2,8 @@
 
 Fetches a random anime/video-game wallpaper from one of several wallpaper services (Wallhaven, with
 Konachan / Yande.re / Picsum fallbacks), crops/resizes it to exactly match each connected display's
-resolution, and sets it as the desktop wallpaper. Runs once at logon.
+resolution, and sets it as the desktop wallpaper. Runs at logon and stays running, re-applying
+wallpapers whenever a monitor is connected/disconnected or the display layout changes.
 
 ## Build & publish
 
@@ -16,12 +17,17 @@ the target machine.
 
 ## Usage
 
-- `WallpaperFetcher.exe --run` — fetch + set wallpaper(s) once (this is what runs at logon).
+- `WallpaperFetcher.exe --run` — fetch + set wallpaper(s) once, then exit.
 - `WallpaperFetcher.exe` (no args) — same as `--run`.
+- `WallpaperFetcher.exe --watch` — fetch + set wallpaper(s) once, then keep running and repeat the
+  whole pass whenever a monitor is connected/disconnected or the display layout changes. This is what
+  runs at logon. Only one watch process can run at a time; a second launch exits immediately.
 - `WallpaperFetcher.exe --category anime|games|random` — one-off override, not persisted.
 - `WallpaperFetcher.exe --install` — register a per-user logon startup entry pointing at *this exe's
-  current path*. Re-run `--install` if you move/republish the exe elsewhere.
-- `WallpaperFetcher.exe --uninstall` — remove the startup entry.
+  current path* and launching it with `--watch`. Re-run `--install` if you move/republish the exe
+  elsewhere (stop any running instance first, or it keeps the old exe loaded).
+- `WallpaperFetcher.exe --uninstall` — remove the startup entry (does not stop a watcher that is
+  already running).
 
 ## Config
 
@@ -63,9 +69,14 @@ launched at logon, so this file is the only record of what happened).
   By default the chain is a strict fallback (`HedgeProviders: false`); set it to `true` to fire all
   providers at once and take the first to answer (each provider starts 400 ms after the previous one,
   so a higher-priority provider still wins when it's healthy). All providers are SFW-only. If *every*
-  provider fails, the whole chain is retried with the backoff below.
+  provider fails, the whole chain is retried with the backoff below. Provider metadata calls time out
+  after 8 seconds instead of the download timeout, so a backlog of dead providers can't stall a
+  display-change update for minutes.
 - **Multi-monitor**: uses the shell's `IDesktopWallpaper` COM interface to enumerate monitors and set
-  a wallpaper per monitor ID, each fetched/cropped to that monitor's exact native resolution. Set
+  a wallpaper per monitor ID, each fetched/cropped to that monitor's exact native resolution. The
+  provider query also carries the monitor's orientation: Wallhaven gets `ratios=portrait|landscape`,
+  and Moebooru posts are filtered to portrait/landscape art (falling back to any sized post if none
+  match), so a rotated display gets artwork composed for it rather than a heavy crop. Set
   `PerMonitorWallpaper: false` to instead fetch one image sized to the first monitor and apply it to
   all displays.
 - **Light/dark theme matching**: reads Windows' own theme setting
@@ -79,11 +90,22 @@ launched at logon, so this file is the only record of what happened).
   (`HKCU\...\Themes\Personalize\AutoColorization`) — Windows recomputes the accent color itself every
   time the wallpaper changes, so there's no color-extraction code here. This is a single system-wide
   color, not per-monitor.
+- **Display changes**: in `--watch` mode the process hosts a hidden window that listens for
+  `WM_DISPLAYCHANGE` and for monitor-device `WM_DEVICECHANGE` events. Hotplug arrives as a burst of
+  messages, so a 2-second debounce coalesces them into one update; the full fetch/crop/set pass then
+  runs again against the new monitor set (so a newly connected display gets a wallpaper sized and
+  oriented for it, and the remaining displays get fresh images too). If the layout changes again
+  while an update is still running, the watcher compares nothing — it simply runs one more pass, so
+  a rotation or arrangement change that lands mid-fetch still ends with the right images.
+  Display-change updates run on the STA UI thread, matching the one-shot path, because
+  `IDesktopWallpaper.GetMonitorRECT` fails from MTA threads.
 - **Startup**: a `HKCU\...\CurrentVersion\Run` entry, not a Task Scheduler task. Task Scheduler's
   per-user `ONLOGON` task creation is blocked by policy on some machines (confirmed on this one:
   `schtasks /Create` returns Access Denied even for a non-elevated, `/RL LIMITED` task); the registry
-  Run key only touches `HKCU` and always works. No artificial startup delay is needed — the retry/
-  backoff below already covers "network isn't up yet right after logon".
+  Run key only touches `HKCU` and always works. The entry launches `--watch`, so the listener is
+  alive for the whole session. No artificial startup delay is needed — the retry/backoff below
+  already covers "network isn't up yet right after logon", and if the first pass still fails the
+  watcher stays alive and tries again on the next display change.
 - **No internet**: transient failures (DNS/connect/timeout) trigger exponential backoff
   (`BaseDelaySeconds * 2^attempt`, so 5s/10s/20s/40s/80s by default) up to `MaxRetries` attempts, then
   the process exits with a non-zero code and logs why. It does not retry forever.
