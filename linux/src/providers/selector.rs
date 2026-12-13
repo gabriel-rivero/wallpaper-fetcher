@@ -43,12 +43,14 @@ pub fn pick(
 
     let mut closest: Option<&WallpaperCandidate> = None;
     let mut closest_distance = f64::MAX;
+    let mut measured = 0usize;
 
     for candidate in sampled {
-        let url = candidate
-            .thumbnail_url
-            .as_deref()
-            .unwrap_or(candidate.image_url.as_str());
+        // Measuring luminance needs the thumbnail; downloading a full-size image just to decide
+        // whether to download it is not worth the bandwidth, so such a candidate is skipped.
+        let Some(url) = candidate.thumbnail_url.as_deref() else {
+            continue;
+        };
 
         let brightness = match fetch(url)
             .and_then(|bytes| average_brightness(&bytes).map_err(FetchError::permanent))
@@ -57,6 +59,7 @@ pub fn pick(
             // A flaky thumbnail must not sink the whole run.
             Err(_) => continue,
         };
+        measured += 1;
 
         if matches_mode(
             mode,
@@ -89,7 +92,12 @@ pub fn pick(
             candidate.clone()
         }
         None => {
-            logger.log("Every thumbnail check failed; picking a candidate at random.");
+            let reason = if measured == 0 {
+                "no candidate offered a thumbnail to measure"
+            } else {
+                "every thumbnail check failed"
+            };
+            logger.log(format!("{reason}; picking a candidate at random."));
             candidates[fastrand::usize(..candidates.len())].clone()
         }
     }
@@ -100,6 +108,7 @@ mod tests {
     use super::*;
     use crate::config::WallpaperCategory;
     use crate::providers::WallpaperOrientation;
+    use std::cell::RefCell;
 
     fn query(preferred_mode: Option<ThemeMode>) -> WallpaperQuery {
         WallpaperQuery {
@@ -143,9 +152,7 @@ mod tests {
 
     #[test]
     fn given_dark_mode_when_one_thumbnail_is_dark_then_that_candidate_wins() {
-        let dark = candidate("dark");
-        let light = candidate("light");
-        let candidates = vec![dark.clone(), light];
+        let candidates = vec![candidate("dark"), candidate("light")];
 
         let picked = pick(
             &candidates,
@@ -159,7 +166,7 @@ mod tests {
                     Ok(solid_jpeg(250))
                 }
             },
-            &Logger::stderr_only(),
+            &Logger::silent(),
         );
 
         assert_eq!(picked.id, "dark");
@@ -167,9 +174,7 @@ mod tests {
 
     #[test]
     fn given_no_candidate_matches_when_picking_then_the_closest_one_is_used() {
-        let nearly_dark = candidate("nearly-dark");
-        let bright = candidate("bright");
-        let candidates = vec![bright, nearly_dark.clone()];
+        let candidates = vec![candidate("bright"), candidate("nearly-dark")];
 
         let picked = pick(
             &candidates,
@@ -183,7 +188,7 @@ mod tests {
                     Ok(solid_jpeg(240))
                 }
             },
-            &Logger::stderr_only(),
+            &Logger::silent(),
         );
 
         assert_eq!(picked.id, "nearly-dark");
@@ -199,7 +204,7 @@ mod tests {
             95,
             150,
             |_| Err(FetchError::transient("offline")),
-            &Logger::stderr_only(),
+            &Logger::silent(),
         );
 
         assert!(candidates.iter().any(|c| c.id == picked.id));
@@ -215,9 +220,60 @@ mod tests {
             95,
             150,
             |_| panic!("no fetch should happen without a theme preference"),
-            &Logger::stderr_only(),
+            &Logger::silent(),
         );
 
         assert_eq!(picked.id, "a");
+    }
+
+    #[test]
+    fn given_more_candidates_than_the_bound_when_picking_then_only_six_thumbnails_are_fetched() {
+        let candidates: Vec<WallpaperCandidate> = (0..10)
+            .map(|index| {
+                let mut entry = candidate("any");
+                entry.id = index.to_string();
+                entry.thumbnail_url = Some(format!("https://example.test/{index}-thumb.jpg"));
+                entry
+            })
+            .collect();
+        let fetched = RefCell::new(0usize);
+
+        // A mid-grey image matches neither threshold, so the loop runs to the end of its sample
+        // instead of returning early.
+        let _ = pick(
+            &candidates,
+            &query(Some(ThemeMode::Dark)),
+            20,
+            200,
+            |_| {
+                *fetched.borrow_mut() += 1;
+                Ok(solid_jpeg(128))
+            },
+            &Logger::silent(),
+        );
+
+        assert_eq!(
+            *fetched.borrow(),
+            MAX_THUMBNAIL_CHECKS,
+            "the bound must hold regardless of how many candidates arrive"
+        );
+    }
+
+    #[test]
+    fn given_candidates_without_thumbnails_when_picking_then_the_full_image_is_not_fetched() {
+        let mut no_thumb = candidate("no-thumb");
+        no_thumb.thumbnail_url = None;
+        let candidates = vec![no_thumb];
+
+        let picked = pick(
+            &candidates,
+            &query(Some(ThemeMode::Dark)),
+            95,
+            150,
+            |_| panic!("a full-size image must not be downloaded to measure luminance"),
+            &Logger::silent(),
+        );
+
+        assert_eq!(picked.id, "no-thumb");
     }
 }

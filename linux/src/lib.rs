@@ -1,9 +1,10 @@
 //! Core of wallpaper-fetcher: one wallpaper pass (fetch, prepare, apply to Plasma) and the watch
-//! loop that repeats it when the display layout changes. `main.rs` is the thin CLI shell.
+//! loop that repeats it when the display layout changes or the last pass failed.
 
 pub mod chain;
 pub mod config;
 pub mod display;
+pub mod download;
 pub mod http;
 pub mod image_ops;
 pub mod logging;
@@ -23,7 +24,6 @@ use http::HttpClient;
 use logging::Logger;
 use plasma::PlasmaSession;
 use providers::{WallpaperOrientation, WallpaperQuery};
-use retry::RetryExhausted;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -31,8 +31,9 @@ use std::time::Duration;
 /// Provider metadata times out quickly: a hotplug often coincides with a brief network drop, and a
 /// dead API must not stall a display-change update.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(8);
-/// Full-size images are allowed longer than metadata.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// A full-size download fails when the connection stalls this long, with no overall deadline: a
+/// 30 MiB wallpaper on a slow link is legitimate.
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest backoff between image download attempts.
 const DOWNLOAD_BACKOFF_CAP: Duration = Duration::from_secs(600);
 
@@ -45,7 +46,8 @@ pub const EXIT_PROVIDERS_EXHAUSTED: i32 = 2;
 pub enum RunOutcome {
     Success,
     Failed(String),
-    ProvidersExhausted(String),
+    /// No usable image could be fetched (provider queries or the image download), after retries.
+    WallpaperUnavailable(String),
 }
 
 impl RunOutcome {
@@ -53,7 +55,7 @@ impl RunOutcome {
         match self {
             RunOutcome::Success => EXIT_OK,
             RunOutcome::Failed(_) => EXIT_ERROR,
-            RunOutcome::ProvidersExhausted(_) => EXIT_PROVIDERS_EXHAUSTED,
+            RunOutcome::WallpaperUnavailable(_) => EXIT_PROVIDERS_EXHAUSTED,
         }
     }
 
@@ -117,31 +119,24 @@ impl WallpaperSource<'_> {
             orientation,
         };
 
-        let candidate = self
+        let candidates = self
             .chain
             .get_wallpaper(&query, config, self.metadata_http, logger)
-            .map_err(|exhausted: RetryExhausted| {
-                RunOutcome::ProvidersExhausted(exhausted.to_string())
-            })?;
+            .map_err(|error| RunOutcome::WallpaperUnavailable(error.message))?;
 
-        let attempts = config.retry_attempts();
-        let bytes = retry::run_with_backoff(
-            || self.download_http.get_bytes(&candidate.image_url),
-            attempts,
-            config.base_delay(),
-            DOWNLOAD_BACKOFF_CAP,
-            |attempt, err, delay| {
-                logger.log(format!(
-                    "Image download attempt {attempt}/{attempts} failed ({}). Retrying in {}s...",
-                    err.message,
-                    delay.as_secs()
-                ))
-            },
+        let plan = download::DownloadPlan {
+            attempts: config.retry_attempts(),
+            base_delay: config.base_delay(),
+            cap: DOWNLOAD_BACKOFF_CAP,
+        };
+        let (candidate, bytes) = download::first_downloadable(
+            &candidates,
+            plan,
+            self.download_http,
+            logger,
             std::thread::sleep,
         )
-        .map_err(|exhausted: RetryExhausted| {
-            RunOutcome::ProvidersExhausted(exhausted.to_string())
-        })?;
+        .map_err(|failure| RunOutcome::WallpaperUnavailable(failure.message))?;
 
         let raw_path = self.paths.cache_dir.join(format!(
             "raw_{screen}{}",
@@ -180,11 +175,10 @@ pub fn run_once(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcom
 
     let detected = active
         .iter()
-        .enumerate()
-        .map(|(position, output)| {
+        .map(|output| {
             format!(
-                "[screen {position}] {} {}x{}",
-                output.name, output.width, output.height
+                "{} {}+{}-{}x{}",
+                output.name, output.position.0, output.position.1, output.width, output.height
             )
         })
         .collect::<Vec<_>>()
@@ -208,33 +202,14 @@ pub fn run_once(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcom
     };
     logger.log(format!(
         "plasmashell reports screen(s): {}",
-        screens
+        plasma::distinct_screen_numbers(&screens)
             .iter()
-            .map(|state| state.screen.to_string())
+            .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ")
     ));
 
-    let metadata_http = HttpClient::new(METADATA_TIMEOUT);
-    let download_http = HttpClient::new(DOWNLOAD_TIMEOUT);
-    let source = WallpaperSource {
-        config,
-        chain: &chain,
-        metadata_http: &metadata_http,
-        download_http: &download_http,
-        paths,
-        logger,
-    };
-
-    // Screen numbers come from Qt's screen list, which follows the compositor's output order, so a
-    // display's position among the enabled outputs is its Plasma screen number.
-    let targets: Vec<(u32, OutputInfo)> = active
-        .iter()
-        .enumerate()
-        .map(|(position, output)| (position as u32, output.clone()))
-        .filter(|(position, _)| plasma::image_for_screen(&screens, *position).is_some())
-        .collect();
-
+    let targets = plasma::pair_outputs_with_screens(&active, &screens);
     if targets.is_empty() {
         return RunOutcome::Failed(
             "plasmashell has no desktop matching any attached display".to_string(),
@@ -247,6 +222,17 @@ pub fn run_once(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcom
             targets.len()
         ));
     }
+
+    let metadata_http = HttpClient::new(METADATA_TIMEOUT);
+    let download_http = HttpClient::for_downloads(DOWNLOAD_IDLE_TIMEOUT);
+    let source = WallpaperSource {
+        config,
+        chain: &chain,
+        metadata_http: &metadata_http,
+        download_http: &download_http,
+        paths,
+        logger,
+    };
 
     if config.per_monitor_wallpaper && targets.len() > 1 {
         for (screen, output) in &targets {
@@ -264,8 +250,19 @@ pub fn run_once(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcom
             ));
         }
     } else {
-        let (primary_screen, primary) = &targets[0];
-        let image = match source.prepare(*primary_screen, primary) {
+        // One image spanned across the outputs: size it for the primary display, not whichever
+        // happens to be first in the compositor's list.
+        let primary = match display::primary_output(&active) {
+            Some(primary) => primary.clone(),
+            None => return RunOutcome::Failed("no primary display".to_string()),
+        };
+        let primary_screen =
+            match plasma::pair_outputs_with_screens(std::slice::from_ref(&primary), &screens) {
+                pairs if !pairs.is_empty() => pairs[0].0,
+                _ => targets[0].0,
+            };
+
+        let image = match source.prepare(primary_screen, &primary) {
             Ok(image) => image,
             Err(outcome) => return outcome,
         };
@@ -276,10 +273,11 @@ pub fn run_once(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcom
             }
         }
         logger.log(format!(
-            "Set wallpaper for all {} display(s) using a {}x{} image.",
+            "Set wallpaper for all {} display(s) using a {}x{} image sized for {}.",
             targets.len(),
             primary.width,
-            primary.height
+            primary.height,
+            primary.name
         ));
     }
 
@@ -310,7 +308,8 @@ fn extension_for(url: &str) -> &'static str {
     }
 }
 
-/// Applies wallpapers once, then keeps applying them whenever the display layout changes.
+/// Applies wallpapers once, then keeps applying them on display changes, and retries a run that
+/// failed even if no display event ever arrives.
 pub fn run_watch(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutcome {
     let guard = match watch::acquire_single_instance(&paths.runtime_dir) {
         Ok(Some(guard)) => guard,
@@ -327,25 +326,37 @@ pub fn run_watch(config: &AppConfig, paths: &Paths, logger: &Logger) -> RunOutco
     let _watchers = watch::spawn_display_watchers(sender, logger);
     logger.log("Watching for monitor connect/disconnect and display changes...");
 
-    let first = run_once(config, paths, logger);
-    if !first.is_success() {
+    let mut last_succeeded = run_once(config, paths, logger).is_success();
+    if !last_succeeded {
         logger.log(format!(
-            "Initial pass did not succeed ({first:?}); staying alive for the next display change."
+            "Initial pass did not succeed; retrying every {} minutes \
+             and on the next display change.",
+            watch::RETRY_TICK.as_secs() / 60
         ));
     }
 
     loop {
-        let Some(reasons) = watch::wait_for_change(&receiver, watch::DEBOUNCE) else {
+        let Some(batch) = watch::wait_for_change(&receiver, watch::DEBOUNCE, watch::RETRY_TICK)
+        else {
             logger.log("Display watchers stopped; leaving watch mode.");
             drop(guard);
             return RunOutcome::Failed("display watchers stopped".to_string());
         };
 
-        logger.log(format!(
-            "Detected {}; updating wallpapers.",
-            watch::describe_reasons(&reasons)
-        ));
+        if batch.is_idle_tick {
+            if last_succeeded {
+                continue;
+            }
+            logger.log("Retrying after the failed pass (no display change needed).");
+        } else {
+            logger.log(format!(
+                "Detected {}; updating wallpapers.",
+                watch::describe_reasons(&batch.reasons)
+            ));
+        }
+
         let outcome = run_once(config, paths, logger);
+        last_succeeded = outcome.is_success();
         if !outcome.is_success() {
             logger.log(format!("Update pass did not succeed: {outcome:?}"));
         }
@@ -361,7 +372,7 @@ mod tests {
         assert_eq!(RunOutcome::Success.exit_code(), 0);
         assert_eq!(RunOutcome::Failed("x".to_string()).exit_code(), 1);
         assert_eq!(
-            RunOutcome::ProvidersExhausted("x".to_string()).exit_code(),
+            RunOutcome::WallpaperUnavailable("x".to_string()).exit_code(),
             2
         );
     }

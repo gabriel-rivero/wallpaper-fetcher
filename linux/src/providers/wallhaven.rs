@@ -60,24 +60,27 @@ impl WallhavenProvider {
         http: &HttpClient,
     ) -> Result<Vec<WallpaperCandidate>, FetchError> {
         let url = build_search_url(query, self.api_key.as_deref());
-        let body = http.get_text(&url)?;
-
-        let response: SearchResponse = serde_json::from_str(&body)
-            .map_err(|err| FetchError::permanent(format!("wallhaven JSON: {err}")))?;
-
-        Ok(response
-            .data
-            .into_iter()
-            .map(|item| WallpaperCandidate {
-                provider_name: "wallhaven",
-                id: item.id,
-                image_url: item.path,
-                thumbnail_url: Some(item.thumbs.small).filter(|thumb| !thumb.trim().is_empty()),
-                width: item.dimension_x,
-                height: item.dimension_y,
-            })
-            .collect())
+        candidates_from_json(&http.get_text(&url)?)
     }
+}
+
+/// Maps a Wallhaven search response to candidates.
+pub fn candidates_from_json(body: &str) -> Result<Vec<WallpaperCandidate>, FetchError> {
+    let response: SearchResponse = serde_json::from_str(body)
+        .map_err(|err| FetchError::permanent(format!("wallhaven JSON: {err}")))?;
+
+    Ok(response
+        .data
+        .into_iter()
+        .map(|item| WallpaperCandidate {
+            provider_name: "wallhaven",
+            id: item.id,
+            image_url: item.path,
+            thumbnail_url: Some(item.thumbs.small).filter(|thumb| !thumb.trim().is_empty()),
+            width: item.dimension_x,
+            height: item.dimension_y,
+        })
+        .collect())
 }
 
 /// Wallhaven's search URL; the parameter order matches the Windows build so both make the same call.
@@ -221,21 +224,48 @@ mod tests {
             "dimension_x":3840,"dimension_y":2160,
             "thumbs":{"small":"https://th.wallhaven.cc/small/ab/abc123.jpg"}}]}"#;
 
-        let response: SearchResponse = serde_json::from_str(body).expect("parses");
-        let item = &response.data[0];
+        let candidates = candidates_from_json(body).expect("parses");
 
-        assert_eq!(item.id, "abc123");
-        assert_eq!(item.dimension_x, 3840);
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.provider_name, "wallhaven");
+        assert_eq!(candidate.id, "abc123");
         assert_eq!(
-            item.thumbs.small,
-            "https://th.wallhaven.cc/small/ab/abc123.jpg"
+            candidate.image_url,
+            "https://w.wallhaven.cc/full/ab/abc123.jpg"
         );
+        assert_eq!(
+            candidate.thumbnail_url.as_deref(),
+            Some("https://th.wallhaven.cc/small/ab/abc123.jpg")
+        );
+        assert_eq!((candidate.width, candidate.height), (3840, 2160));
+    }
+
+    #[test]
+    fn given_a_candidate_without_a_thumbnail_when_parsing_then_none_is_recorded() {
+        let body = r#"{"data":[{"id":"x","path":"https://w.wallhaven.cc/full/x/x.jpg",
+            "dimension_x":1920,"dimension_y":1080,"thumbs":{"small":""}}]}"#;
+
+        let candidates = candidates_from_json(body).expect("parses");
+
+        assert_eq!(candidates[0].thumbnail_url, None);
     }
 
     #[test]
     fn given_an_empty_response_when_parsing_then_no_candidates_are_produced() {
-        let response: SearchResponse = serde_json::from_str(r#"{"data":[]}"#).expect("parses");
+        let candidates = candidates_from_json(r#"{"data":[]}"#).expect("parses");
 
-        assert!(response.data.is_empty());
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn given_a_broken_payload_when_parsing_then_it_is_a_permanent_error() {
+        let error = candidates_from_json("{\"data\": [oops").expect_err("not JSON");
+
+        assert!(
+            !error.is_transient,
+            "a malformed payload must not be retried"
+        );
+        assert!(error.message.contains("wallhaven JSON"));
     }
 }

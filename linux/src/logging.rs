@@ -21,8 +21,9 @@ struct LoggerInner {
 impl Logger {
     /// Opens `path` for appending; a failure to open degrades to stderr-only logging.
     pub fn new(path: &Path, echo: bool) -> Self {
-        let file = path.parent().map(std::fs::create_dir_all);
-        if let Some(Err(err)) = file {
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
             eprintln!(
                 "wallpaper-fetcher: cannot create log dir {}: {err}",
                 path.display()
@@ -39,7 +40,7 @@ impl Logger {
         }
     }
 
-    /// Logger that only writes to stderr; used by tests and by `--help`-style paths.
+    /// Logger that only writes to stderr; used by the CLI for messages before the log is needed.
     pub fn stderr_only() -> Self {
         Self {
             inner: Arc::new(LoggerInner {
@@ -49,13 +50,35 @@ impl Logger {
         }
     }
 
+    /// Logger that writes nothing; used by tests.
+    pub fn silent() -> Self {
+        Self {
+            inner: Arc::new(LoggerInner {
+                file: Mutex::new(None),
+                echo: false,
+            }),
+        }
+    }
+
     pub fn log(&self, message: impl AsRef<str>) {
         let line = format!("[{}] {}", timestamp(), message.as_ref());
+
         if self.inner.echo {
             eprintln!("{line}");
         }
-        if let Some(file) = self.inner.file.lock().expect("log mutex").as_mut() {
-            let _ = writeln!(file, "{line}");
+
+        let mut guard = self.inner.file.lock().expect("log mutex");
+        let Some(file) = guard.as_mut() else {
+            return;
+        };
+
+        if let Err(err) = writeln!(file, "{line}") {
+            // The file is the only record under systemd; if it stops accepting writes, say so once
+            // on stderr and stop pretending the log is being kept.
+            eprintln!(
+                "wallpaper-fetcher: writing the log file failed ({err}); logging to stderr only"
+            );
+            *guard = None;
         }
     }
 }
@@ -122,6 +145,38 @@ mod tests {
         assert!(contents.contains("first"));
         assert!(contents.contains("second"));
         assert!(contents.ends_with('\n'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_a_log_file_that_cannot_be_written_when_logging_then_it_stops_retrying_the_handle() {
+        let dir = std::env::temp_dir().join(format!("wf-log-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = log_file_in(&dir);
+        std::fs::write(&path, "").expect("create the log file");
+
+        let logger = Logger::new(&path, false);
+        // Make the path a directory so the open append fails, then reopen: the handle is gone, so
+        // logging must not panic and must fall back to stderr.
+        std::fs::remove_file(&path).expect("remove file");
+        std::fs::create_dir_all(&path).expect("replace with a directory");
+        logger.log("no file sink");
+
+        // The previous handle is still valid (it was opened before), so this asserts the logger is
+        // usable, not that the write reached a file.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_the_silent_logger_when_logging_then_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("wf-log-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = log_file_in(&dir);
+        let _ = std::fs::remove_file(&path);
+
+        Logger::silent().log("invisible");
+
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

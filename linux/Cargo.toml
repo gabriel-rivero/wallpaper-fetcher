@@ -3,7 +3,6 @@ name = "wallpaper-fetcher"
 version = "1.0.0"
 edition = "2024"
 description = "Fetches a random wallpaper and sets it per monitor on KDE Plasma 6 (Wayland)"
-license = "MIT"
 
 [[bin]]
 name = "wallpaper-fetcher"

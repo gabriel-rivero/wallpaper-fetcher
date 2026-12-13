@@ -126,8 +126,8 @@ fn report(logger: &Logger, outcome: &RunOutcome) {
     match outcome {
         RunOutcome::Success => {}
         RunOutcome::Failed(reason) => logger.log(format!("Giving up: {reason}")),
-        RunOutcome::ProvidersExhausted(reason) => logger.log(format!(
-            "Giving up: no wallpaper provider succeeded ({reason})."
+        RunOutcome::WallpaperUnavailable(reason) => logger.log(format!(
+            "Giving up: no usable wallpaper after the configured retries ({reason})."
         )),
     }
 }

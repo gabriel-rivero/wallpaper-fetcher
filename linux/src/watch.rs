@@ -1,11 +1,12 @@
 // Watch mode plumbing: a single-instance lock so a systemd start and a manual run cannot fight over
-// the wallpaper, plus the two display-change sources (udev hotplug, layout polling) and the
-// debounce that coalesces a hotplug burst into one update.
+// the wallpaper, the two display-change sources, the debounce that coalesces a hotplug burst into
+// one update, and the idle tick that retries a failed pass.
 
 use crate::logging::Logger;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -16,6 +17,13 @@ pub const DEBOUNCE: Duration = Duration::from_secs(2);
 /// How often the output layout is re-read; udev covers hotplug faster, this catches rotation,
 /// resolution and enable/disable changes that produce no device event.
 pub const LAYOUT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often a pass that failed is retried when no display event arrives. The provider chain's own
+/// retry only covers about a minute, so an offline start would otherwise wait for a hotplug.
+pub const RETRY_TICK: Duration = Duration::from_secs(5 * 60);
+
+/// After this many consecutive layout reads fail, each failure is logged again (once a minute).
+const POLL_FAILURE_LOG_INTERVAL: u32 = 12;
 
 /// Why a wallpaper pass was scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +41,13 @@ impl ChangeReason {
     }
 }
 
+/// One debounced wake-up: either a burst of display events, or the idle retry tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub reasons: Vec<ChangeReason>,
+    pub is_idle_tick: bool,
+}
+
 /// Held for the lifetime of a watch process; the lock is released when dropped.
 pub struct SingleInstanceGuard {
     _file: File,
@@ -48,7 +63,12 @@ impl SingleInstanceGuard {
 pub fn acquire_single_instance(runtime_dir: &Path) -> Result<Option<SingleInstanceGuard>, String> {
     let path = SingleInstanceGuard::lock_path(runtime_dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        // 0700: the lock directory may be a uid-named fallback, and no other user should be able
+        // to pre-create the lock file and keep the watcher from starting.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|err| format!("creating {} failed: {err}", parent.display()))?;
     }
 
@@ -100,6 +120,7 @@ fn spawn_udev_watcher(sender: Sender<ChangeReason>, logger: Logger) -> std::thre
         };
 
         let Some(stdout) = child.stdout.take() else {
+            logger.log("udevadm started without a readable stream; relying on layout polling.");
             return;
         };
 
@@ -114,6 +135,10 @@ fn spawn_udev_watcher(sender: Sender<ChangeReason>, logger: Logger) -> std::thre
 
         let _ = child.kill();
         let _ = child.wait();
+        // Reaching here means hotplug is no longer being watched; say so instead of leaving the
+        // start-up line as the last word.
+        logger
+            .log("udev hotplug watching stopped (udevadm exited); layout polling is still active.");
     })
 }
 
@@ -126,13 +151,37 @@ fn spawn_layout_poller(
         let mut previous = crate::display::load_outputs()
             .map(|outputs| crate::display::layout_signature(&outputs))
             .unwrap_or_default();
+        let mut consecutive_failures: u32 = 0;
 
         loop {
             std::thread::sleep(LAYOUT_POLL_INTERVAL);
 
-            let Ok(outputs) = crate::display::load_outputs() else {
-                continue;
+            let outputs = match crate::display::load_outputs() {
+                Ok(outputs) => {
+                    if consecutive_failures > 0 {
+                        logger.log(format!(
+                            "kscreen-doctor is readable again after \
+                             {consecutive_failures} failed poll(s)."
+                        ));
+                    }
+                    consecutive_failures = 0;
+                    outputs
+                }
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures == 1
+                        || consecutive_failures.is_multiple_of(POLL_FAILURE_LOG_INTERVAL)
+                    {
+                        logger.log(format!(
+                            "Warning: cannot read the display layout ({err}); \
+                             {consecutive_failures} consecutive failure(s). \
+                             Display changes may be missed."
+                        ));
+                    }
+                    continue;
+                }
             };
+
             let signature = crate::display::layout_signature(&outputs);
             if signature != previous {
                 previous = signature;
@@ -145,13 +194,24 @@ fn spawn_layout_poller(
     })
 }
 
-/// Blocks until a change arrives, then keeps collecting for `debounce` so a hotplug burst becomes
-/// one update. Returns `None` when every watcher has gone away.
+/// Blocks until a change arrives or the idle tick elapses, then keeps collecting for `debounce`
+/// so a hotplug burst becomes one update. Returns `None` when every watcher has gone away.
 pub fn wait_for_change(
     receiver: &Receiver<ChangeReason>,
     debounce: Duration,
-) -> Option<Vec<ChangeReason>> {
-    let first = receiver.recv().ok()?;
+    idle_tick: Duration,
+) -> Option<Batch> {
+    let first = match receiver.recv_timeout(idle_tick) {
+        Ok(reason) => reason,
+        Err(RecvTimeoutError::Timeout) => {
+            return Some(Batch {
+                reasons: Vec::new(),
+                is_idle_tick: true,
+            });
+        }
+        Err(RecvTimeoutError::Disconnected) => return None,
+    };
+
     let mut reasons = vec![first];
     let mut deadline = Instant::now() + debounce;
 
@@ -171,7 +231,10 @@ pub fn wait_for_change(
         }
     }
 
-    Some(reasons)
+    Some(Batch {
+        reasons,
+        is_idle_tick: false,
+    })
 }
 
 /// Human-readable summary of a debounced burst, for the log.
@@ -196,13 +259,34 @@ mod tests {
             sender.send(ChangeReason::LayoutChange).expect("send 3");
         });
 
-        let reasons = wait_for_change(&receiver, Duration::from_millis(50)).expect("a batch");
+        let batch = wait_for_change(
+            &receiver,
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+        )
+        .expect("a batch");
 
-        assert_eq!(reasons.len(), 3);
+        assert!(!batch.is_idle_tick);
+        assert_eq!(batch.reasons.len(), 3);
         assert_eq!(
-            describe_reasons(&reasons),
+            describe_reasons(&batch.reasons),
             "display layout change and monitor connected/disconnected"
         );
+    }
+
+    #[test]
+    fn given_no_events_when_the_idle_tick_elapses_then_an_empty_batch_is_returned() {
+        let (_sender, receiver) = channel::<ChangeReason>();
+
+        let batch = wait_for_change(
+            &receiver,
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        )
+        .expect("the tick still reports");
+
+        assert!(batch.is_idle_tick);
+        assert!(batch.reasons.is_empty());
     }
 
     #[test]
@@ -210,7 +294,14 @@ mod tests {
         let (sender, receiver) = channel::<ChangeReason>();
         drop(sender);
 
-        assert!(wait_for_change(&receiver, Duration::from_millis(20)).is_none());
+        assert!(
+            wait_for_change(
+                &receiver,
+                Duration::from_millis(20),
+                Duration::from_secs(30)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -231,6 +322,27 @@ mod tests {
             third.is_some(),
             "the lock is released when the first guard drops"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_a_missing_runtime_dir_when_acquiring_then_it_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("wf-watch-new-{}", std::process::id()));
+        let nested = dir.join("nested");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let guard = acquire_single_instance(&nested).expect("lock in a new directory");
+        assert!(guard.is_some());
+
+        let mode = std::fs::metadata(&nested)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "the lock directory must not be world-readable");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
