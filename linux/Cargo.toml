@@ -1,0 +1,29 @@
+[package]
+name = "wallpaper-fetcher"
+version = "1.0.0"
+edition = "2024"
+description = "Fetches a random wallpaper and sets it per monitor on KDE Plasma 6 (Wayland)"
+license = "MIT"
+
+[[bin]]
+name = "wallpaper-fetcher"
+path = "src/main.rs"
+
+[lib]
+name = "wallpaper_fetcher"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+zbus = "5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

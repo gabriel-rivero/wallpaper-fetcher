@@ -5,7 +5,11 @@ Konachan / Yande.re / Picsum fallbacks), crops/resizes it to exactly match each 
 resolution, and sets it as the desktop wallpaper. Runs at logon and stays running, re-applying
 wallpapers whenever a monitor is connected/disconnected or the display layout changes.
 
-## Build & publish
+Two builds: a Windows one (`src/`, .NET 8) and a Linux one (`linux/`, Rust, KDE Plasma 6 on
+Wayland) that share the same providers, config keys and behaviour. See
+[linux/README.md](linux/README.md) for the Linux build, dependencies and platform differences.
+
+## Build & publish (Windows)
 
 ```
 dotnet publish src/WallpaperFetcher -c Release -r win-x64 --self-contained true ^
